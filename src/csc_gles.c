@@ -242,78 +242,192 @@ bool csc_gles_check_ext(const char *ext_str)
 	return gles_is_ext_supported(g_egl_display, ext_str);
 }
 
-bool csc_gles_import_mem(const csc_gles_buffer_type_t type,
-			 const int width, const int height,
-			 const void *src,
-			 csc_gles_imported_buffer_t **out_buf)
+static void setup_texture_2d(GLuint tex, GLenum min_filter)
 {
-	if (!out_buf) {
-		LOG_E("Invalid pointer %p was passed in.", out_buf);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, min_filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+/*
+ * Wrap a single DMA-BUF plane as a GL_TEXTURE_2D through an EGLImage.
+ * width/height are in pixels, offset/pitch in bytes.
+ */
+static bool make_egl_texture(int width, int height, int fourcc,
+			     int fd, int offset, int pitch, GLuint *out_tex)
+{
+	if (!eglCreateImageKHR || !glEGLImageTargetTexture2DOES ||
+	    width <= 0 || height <= 0 || fd < 0 || pitch <= 0)
 		return false;
-	}
-	*out_buf = nullptr;
 
-	csc_gles_imported_buffer_t *buf = (csc_gles_imported_buffer_t *) malloc(sizeof(csc_gles_imported_buffer_t));
-
-	buf->type = type;
-	switch (type) {
-	case CSC_GLES_BUFFER_TYPE_RGBA8888: {
-		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
-		buf->buffer.rgba_buffer->width = width;
-		buf->buffer.rgba_buffer->height = height;
-
-		// Import data to OpenGL 2D texture
-		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
-		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
-
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
-			width, height, 0,
-			GL_RGBA, GL_UNSIGNED_BYTE, src);
-
-		glBindTexture(GL_TEXTURE_2D, 0);
-		LOG_D("Generated texture %u\n", buf->buffer.rgba_buffer->tex_id);
-	}
-	break;
-	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
-		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
-		buf->buffer.rgba_buffer->width = width;
-		buf->buffer.rgba_buffer->height = height;
-
-		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
-		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
-
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2,
-			width, height, 0,
-			GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, src);
-
-		glBindTexture(GL_TEXTURE_2D, 0);
-		LOG_D("Generated texture %u\n", buf->buffer.rgba_buffer->tex_id);
-	}
-	break;
-	case CSC_GLES_BUFFER_TYPE_NV12: {
-		// TODO: finish this.
-		buf->buffer.nv12_buffer = (nv12_buffer_t *) malloc(sizeof(nv12_buffer_t));
-		LOG_E("We have not implemented this.\n");
-		return false;
-	}
-	break;
-	default:
-		LOG_E("Unsupported buffer type: %u\n", type);
+	EGLImageKHR image = eglCreateImageKHR(
+		g_egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
+		(EGLClientBuffer)NULL,
+		(EGLint[]){
+			EGL_WIDTH, width,
+			EGL_HEIGHT, height,
+			EGL_LINUX_DRM_FOURCC_EXT, fourcc,
+			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, offset,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, pitch,
+			EGL_NONE
+		});
+	if (image == EGL_NO_IMAGE_KHR) {
+		LOG_D("eglCreateImageKHR failed for fourcc 0x%x: 0x%x\n",
+		      fourcc, eglGetError());
 		return false;
 	}
 
+	while (glGetError() != GL_NO_ERROR)
+		;
+
+	GLuint tex = 0;
+	glGenTextures(1, &tex);
+	setup_texture_2d(tex, GL_LINEAR);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+	eglDestroyImageKHR(g_egl_display, image);
+	glBindTexture(GL_TEXTURE_2D, 0);
+
+	if (glGetError() != GL_NO_ERROR) {
+		glDeleteTextures(1, &tex);
+		return false;
+	}
+	*out_tex = tex;
+	return true;
+}
+
+static bool import_nv12_dmabuf_locked(int width, int height, int fd,
+				      int y_offset, int y_stride,
+				      int uv_offset, int uv_stride,
+				      csc_gles_imported_buffer_t **out_buf)
+{
+	if (!out_buf || width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+	    fd < 0 || y_stride < width || uv_stride < width)
+		return false;
+
+	nv12_buffer_t *nv = (nv12_buffer_t *)calloc(1, sizeof(*nv));
+	if (!nv)
+		return false;
+	nv->y_width = width;
+	nv->y_height = height;
+	nv->uv_width = width / 2;
+	nv->uv_height = height / 2;
+
+	if (!make_egl_texture(width, height, DRM_FORMAT_R8,
+			      fd, y_offset, y_stride, &nv->y_tex_id)) {
+		LOG_D("Cannot import NV12 Y plane as R8, falling back\n");
+		free(nv);
+		return false;
+	}
+	if (!make_egl_texture(width / 2, height / 2, DRM_FORMAT_GR88,
+			      fd, uv_offset, uv_stride, &nv->uv_tex_id)) {
+		LOG_D("Cannot import NV12 UV plane as GR88, falling back\n");
+		glDeleteTextures(1, &nv->y_tex_id);
+		free(nv);
+		return false;
+	}
+
+	csc_gles_imported_buffer_t *buf =
+		(csc_gles_imported_buffer_t *)calloc(1, sizeof(*buf));
+	if (!buf) {
+		glDeleteTextures(1, &nv->y_tex_id);
+		glDeleteTextures(1, &nv->uv_tex_id);
+		free(nv);
+		return false;
+	}
+	buf->type = CSC_GLES_BUFFER_TYPE_NV12;
+	buf->buffer.nv12_buffer = nv;
 	*out_buf = buf;
 	return true;
+}
+
+bool csc_gles_import_nv12_dmabuf(const int width, const int height,
+				 const int fd,
+				 const int y_offset, const int y_stride,
+				 const int uv_offset, const int uv_stride,
+				 csc_gles_imported_buffer_t **out_buf)
+{
+	if (!out_buf)
+		return false;
+	*out_buf = nullptr;
+
+	pthread_mutex_lock(&g_lock);
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = import_nv12_dmabuf_locked(width, height, fd,
+					    y_offset, y_stride,
+					    uv_offset, uv_stride, out_buf);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+bool csc_gles_import_dmabuf_with_stride(const csc_gles_buffer_type_t type,
+					const int width, const int height,
+					const int stride, const int fd,
+					csc_gles_imported_buffer_t **out_buf)
+{
+	if (!out_buf)
+		return false;
+	*out_buf = nullptr;
+
+	if (width <= 0 || height <= 0 || stride <= 0 || fd < 0)
+		return false;
+
+	pthread_mutex_lock(&g_lock);
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = false;
+	switch (type) {
+	case CSC_GLES_BUFFER_TYPE_RGBA8888:
+	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
+		GLuint tex = 0;
+		int fourcc = (type == CSC_GLES_BUFFER_TYPE_RGBA8888)
+				     ? DRM_FORMAT_ABGR8888
+				     : DRM_FORMAT_ABGR2101010;
+		if (make_egl_texture(width, height, fourcc, fd, 0, stride, &tex)) {
+			csc_gles_imported_buffer_t *buf =
+				(csc_gles_imported_buffer_t *)calloc(1, sizeof(*buf));
+			rgba_buffer_t *rgba = (rgba_buffer_t *)calloc(1, sizeof(*rgba));
+			if (buf && rgba) {
+				rgba->tex_id = tex;
+				rgba->width = width;
+				rgba->height = height;
+				buf->type = type;
+				buf->buffer.rgba_buffer = rgba;
+				*out_buf = buf;
+				ok = true;
+			} else {
+				free(buf);
+				free(rgba);
+			}
+			if (!ok)
+				glDeleteTextures(1, &tex);
+		}
+	} break;
+	case CSC_GLES_BUFFER_TYPE_NV12:
+		/* Tightly packed NV12: the UV plane follows the luma plane. */
+		ok = import_nv12_dmabuf_locked(width, height, fd,
+					       0, stride,
+					       stride * height, stride, out_buf);
+		break;
+	default:
+		LOG_E("Unsupported buffer type: %u\n", type);
+		break;
+	}
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
+	return ok;
 }
 
 bool csc_gles_import_dmabuf(const csc_gles_buffer_type_t type,
@@ -321,125 +435,98 @@ bool csc_gles_import_dmabuf(const csc_gles_buffer_type_t type,
 			    const int fd,
 			    csc_gles_imported_buffer_t **out_buf)
 {
-		if (!out_buf) {
-		LOG_E("Invalid pointer %p was passed in.", out_buf);
+	int stride = width * 4;
+	if (type == CSC_GLES_BUFFER_TYPE_NV12)
+		stride = width;
+	return csc_gles_import_dmabuf_with_stride(type, width, height, stride, fd, out_buf);
+}
+
+bool csc_gles_import_mem(const csc_gles_buffer_type_t type,
+			 const int width, const int height,
+			 const void *src,
+			 csc_gles_imported_buffer_t **out_buf)
+{
+	if (!out_buf || !src || width <= 0 || height <= 0)
 		return false;
-	}
 	*out_buf = nullptr;
 
-	csc_gles_imported_buffer_t *buf = (csc_gles_imported_buffer_t *) malloc(sizeof(csc_gles_imported_buffer_t));
+	if (type != CSC_GLES_BUFFER_TYPE_RGBA8888 &&
+	    type != CSC_GLES_BUFFER_TYPE_RGBA1010102) {
+		LOG_E("Unsupported in-memory buffer type: %u\n", type);
+		return false;
+	}
+
+	pthread_mutex_lock(&g_lock);
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	rgba_buffer_t *rgba = (rgba_buffer_t *)calloc(1, sizeof(*rgba));
+	csc_gles_imported_buffer_t *buf =
+		(csc_gles_imported_buffer_t *)calloc(1, sizeof(*buf));
+	if (!rgba || !buf) {
+		free(rgba);
+		free(buf);
+		eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	rgba->width = width;
+	rgba->height = height;
+	glGenTextures(1, &rgba->tex_id);
+	setup_texture_2d(rgba->tex_id, GL_LINEAR);
+	if (type == CSC_GLES_BUFFER_TYPE_RGBA8888) {
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
+			     GL_RGBA, GL_UNSIGNED_BYTE, src);
+	} else {
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, width, height, 0,
+			     GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, src);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
 
 	buf->type = type;
-	switch (type) {
-	case CSC_GLES_BUFFER_TYPE_RGBA8888: {
-		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
-		buf->buffer.rgba_buffer->width = width;
-		buf->buffer.rgba_buffer->height = height;
-
-		// Create OpenGL image
-		EGLImageKHR image = eglCreateImageKHR(g_egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, (EGLClientBuffer)NULL , (EGLint[]) {
-			EGL_WIDTH, width,
-			EGL_HEIGHT, height,
-			//EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ARGB8888,
-			EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
-			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
-			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-			EGL_DMA_BUF_PLANE0_PITCH_EXT, width * 4,
-			EGL_NONE
-		});
-		if (image == EGL_NO_IMAGE_KHR) {
-			LOG_E("Failed to create KHR image, egl err: 0x%x\n", eglGetError());
-			return false;
-		}
-		LOG_D("Created KHR image %p\n", image);
-
-		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
-		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
-
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-
-		glBindTexture(GL_TEXTURE_2D, 0);
-		LOG_D("Generated texture %u\n", buf->buffer.rgba_buffer->tex_id);
-
-		eglDestroyImageKHR(g_egl_display, image);
-	}
-	break;
-	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
-		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
-		buf->buffer.rgba_buffer->width = width;
-		buf->buffer.rgba_buffer->height = height;
-
-		EGLImageKHR image = eglCreateImageKHR(g_egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, (EGLClientBuffer)NULL, (EGLint[]) {
-			EGL_WIDTH, width,
-			EGL_HEIGHT, height,
-			EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR2101010,
-			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
-			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-			EGL_DMA_BUF_PLANE0_PITCH_EXT, width * 4,
-			EGL_NONE
-		});
-		if (image == EGL_NO_IMAGE_KHR) {
-			LOG_E("Failed to create KHR image, egl err: 0x%x\n", eglGetError());
-			return false;
-		}
-
-		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
-		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
-
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-
-		glBindTexture(GL_TEXTURE_2D, 0);
-		LOG_D("Generated RGBA1010102 texture %u\n", buf->buffer.rgba_buffer->tex_id);
-
-		eglDestroyImageKHR(g_egl_display, image);
-	}
-	break;
-	case CSC_GLES_BUFFER_TYPE_NV12: {
-		// TODO: finish this.
-		LOG_E("We have not implemented this.\n");
-		return false;
-	}
-	break;
-	default:
-		LOG_E("Unsupported buffer type: %u\n", type);
-		return false;
-	}
-
+	buf->buffer.rgba_buffer = rgba;
 	*out_buf = buf;
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
 	return true;
 }
 
 void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf)
 {
-	csc_gles_buffer_type_t t = buf->type;
-	switch (t) {
-	case CSC_GLES_BUFFER_TYPE_RGBA8888:
-	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
-		glDeleteTextures(1, &buf->buffer.rgba_buffer->tex_id);
-		LOG_D("Deleted texture %u\n", buf->buffer.rgba_buffer->tex_id);
-		free(buf->buffer.rgba_buffer);
-	}
-	break;
-	case CSC_GLES_BUFFER_TYPE_NV12: {
-		// TODO: finish this.
-		free(buf->buffer.nv12_buffer);
-	}
-	break;
-	default:
-		LOG_E("Unsupported buffer type: %u, nothing to do.\n", t);
+	if (!buf)
+		return;
+
+	pthread_mutex_lock(&g_lock);
+	if (csc_gles_is_ready() && csc_gles_make_current_locked()) {
+		switch (buf->type) {
+		case CSC_GLES_BUFFER_TYPE_RGBA8888:
+		case CSC_GLES_BUFFER_TYPE_RGBA1010102:
+			if (buf->buffer.rgba_buffer) {
+				glDeleteTextures(1, &buf->buffer.rgba_buffer->tex_id);
+				free(buf->buffer.rgba_buffer);
+			}
+			break;
+		case CSC_GLES_BUFFER_TYPE_NV12:
+			if (buf->buffer.nv12_buffer) {
+				glDeleteTextures(1, &buf->buffer.nv12_buffer->y_tex_id);
+				glDeleteTextures(1, &buf->buffer.nv12_buffer->uv_tex_id);
+				free(buf->buffer.nv12_buffer);
+			}
+			break;
+		default:
+			LOG_E("Unsupported buffer type: %u, nothing to do.\n", buf->type);
+			break;
+		}
+		eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	}
 	free(buf);
+	pthread_mutex_unlock(&g_lock);
 }
+
 
 static bool csc_gles_convert_rgba8888_to_nv12_locked(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz)
 {

@@ -115,6 +115,30 @@ bool csc_gles_import_dmabuf(const csc_gles_buffer_type_t type,
 			    const int width, const int height,
 			    const int fd,
 			    csc_gles_imported_buffer_t **out_buf);
+
+/**
+ * Import a DMA-BUF with an explicit row stride in bytes. The plain
+ * csc_gles_import_dmabuf() assumes a tightly packed buffer, which is not
+ * true for gralloc buffers with padding.
+ */
+bool csc_gles_import_dmabuf_with_stride(const csc_gles_buffer_type_t type,
+					const int width, const int height,
+					const int stride, const int fd,
+					csc_gles_imported_buffer_t **out_buf);
+
+/**
+ * Import a single-plane NV12 DMA-BUF as two GLES textures (Y as R8, UV as
+ * RG8) so it can be sampled directly by the NV12 -> RGBA shader. Offsets and
+ * strides are in bytes. Returns false when the EGL implementation cannot
+ * import the planes; callers should then fall back to the CPU upload path in
+ * csc_gles_convert_nv12_to_rgba8888().
+ */
+bool csc_gles_import_nv12_dmabuf(const int width, const int height,
+				 const int fd,
+				 const int y_offset, const int y_stride,
+				 const int uv_offset, const int uv_stride,
+				 csc_gles_imported_buffer_t **out_buf);
+
 void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf);
 
 bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz);
