@@ -230,6 +230,27 @@ bool csc_gles_import_mem(const csc_gles_buffer_type_t type,
 		LOG_D("Generated texture %u\n", buf->buffer.rgba_buffer->tex_id);
 	}
 	break;
+	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
+		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
+		buf->buffer.rgba_buffer->width = width;
+		buf->buffer.rgba_buffer->height = height;
+
+		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
+		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2,
+			width, height, 0,
+			GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, src);
+
+		glBindTexture(GL_TEXTURE_2D, 0);
+		LOG_D("Generated texture %u\n", buf->buffer.rgba_buffer->tex_id);
+	}
+	break;
 	case CSC_GLES_BUFFER_TYPE_NV12: {
 		// TODO: finish this.
 		buf->buffer.nv12_buffer = (nv12_buffer_t *) malloc(sizeof(nv12_buffer_t));
@@ -299,6 +320,41 @@ bool csc_gles_import_dmabuf(const csc_gles_buffer_type_t type,
 		eglDestroyImageKHR(g_egl_display, image);
 	}
 	break;
+	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
+		buf->buffer.rgba_buffer = (rgba_buffer_t *) malloc(sizeof(rgba_buffer_t));
+		buf->buffer.rgba_buffer->width = width;
+		buf->buffer.rgba_buffer->height = height;
+
+		EGLImageKHR image = eglCreateImageKHR(g_egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, (EGLClientBuffer)NULL, (EGLint[]) {
+			EGL_WIDTH, width,
+			EGL_HEIGHT, height,
+			EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR2101010,
+			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, width * 4,
+			EGL_NONE
+		});
+		if (image == EGL_NO_IMAGE_KHR) {
+			LOG_E("Failed to create KHR image, egl err: 0x%x\n", eglGetError());
+			return false;
+		}
+
+		glGenTextures(1, &buf->buffer.rgba_buffer->tex_id);
+		glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
+
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+		glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+
+		glBindTexture(GL_TEXTURE_2D, 0);
+		LOG_D("Generated RGBA1010102 texture %u\n", buf->buffer.rgba_buffer->tex_id);
+
+		eglDestroyImageKHR(g_egl_display, image);
+	}
+	break;
 	case CSC_GLES_BUFFER_TYPE_NV12: {
 		// TODO: finish this.
 		LOG_E("We have not implemented this.\n");
@@ -318,7 +374,8 @@ void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf)
 {
 	csc_gles_buffer_type_t t = buf->type;
 	switch (t) {
-	case CSC_GLES_BUFFER_TYPE_RGBA8888: {
+	case CSC_GLES_BUFFER_TYPE_RGBA8888:
+	case CSC_GLES_BUFFER_TYPE_RGBA1010102: {
 		glDeleteTextures(1, &buf->buffer.rgba_buffer->tex_id);
 		LOG_D("Deleted texture %u\n", buf->buffer.rgba_buffer->tex_id);
 		free(buf->buffer.rgba_buffer);

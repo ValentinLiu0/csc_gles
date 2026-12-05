@@ -53,6 +53,7 @@ extern "C" {
 typedef enum csc_gles_buffer_type {
 	CSC_GLES_BUFFER_TYPE_RGBA8888,
 	CSC_GLES_BUFFER_TYPE_NV12,
+	CSC_GLES_BUFFER_TYPE_RGBA1010102,
 	CSC_GLES_BUFFER_TYPE_MAX
 } csc_gles_buffer_type_t, buffer_type_t;
 
