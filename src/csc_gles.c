@@ -26,6 +26,12 @@ static bool g_allow_khr_ext = false;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_refcount;
 
+/* Programs are expensive to compile/link; keep them for the context lifetime. */
+static GLuint g_program_nv12_to_rgba;
+static GLuint g_program_nv15_to_rgba;
+static GLuint g_program_rgba_to_nv12;
+static GLuint g_program_rgba1010102_to_nv15;
+
 bool csc_gles_is_ready(void)
 {
 	if (!g_egl_display || !g_egl_context) {
@@ -133,6 +139,33 @@ static bool csc_gles_make_current_locked(void)
 	return true;
 }
 
+static bool get_graphics_program(
+	GLuint *cache, const char *vertex_src, const char *fragment_src)
+{
+	if (*cache)
+		return true;
+
+	GLuint program = 0;
+	if (!gles_create_graphics_program(vertex_src, fragment_src, &program))
+		return false;
+
+	*cache = program;
+	return true;
+}
+
+static bool get_compute_program(GLuint *cache, const char *shader_src)
+{
+	if (*cache)
+		return true;
+
+	GLuint program = 0;
+	if (!gles_create_compute_program(shader_src, &program))
+		return false;
+
+	*cache = program;
+	return true;
+}
+
 bool csc_gles_init(void)
 {
 	pthread_mutex_lock(&g_lock);
@@ -172,6 +205,22 @@ void csc_gles_deinit(void)
 	eglCreateImageKHR = nullptr;
 	eglDestroyImageKHR = nullptr;
 	glEGLImageTargetTexture2DOES = nullptr;
+
+	if (g_egl_display && g_egl_context)
+		eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, g_egl_context);
+
+	if (g_program_nv12_to_rgba)
+		glDeleteProgram(g_program_nv12_to_rgba);
+	if (g_program_nv15_to_rgba)
+		glDeleteProgram(g_program_nv15_to_rgba);
+	if (g_program_rgba_to_nv12)
+		glDeleteProgram(g_program_rgba_to_nv12);
+	if (g_program_rgba1010102_to_nv15)
+		glDeleteProgram(g_program_rgba1010102_to_nv15);
+	g_program_nv12_to_rgba = 0;
+	g_program_nv15_to_rgba = 0;
+	g_program_rgba_to_nv12 = 0;
+	g_program_rgba1010102_to_nv15 = 0;
 
 	if (g_egl_display) {
 		eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -412,8 +461,11 @@ static bool csc_gles_convert_rgba8888_to_nv12_locked(const csc_gles_imported_buf
 		return false;
 	}
 
-	GLuint program;
-	gles_create_compute_program(rgba8888tonv12_compute_shader_src, &program);
+	if (!get_compute_program(&g_program_rgba_to_nv12,
+				 rgba8888tonv12_compute_shader_src)) {
+		return false;
+	}
+	GLuint program = g_program_rgba_to_nv12;
 
 	size_t nv12_total_size = (size_t)width * (size_t)height * 3 / 2;
 	// Create the SSBO output of shader
@@ -602,12 +654,13 @@ static bool csc_gles_convert_nv12_to_rgba8888_locked(
 	eglDestroyImageKHR(g_egl_display, image);
 	image = EGL_NO_IMAGE_KHR;
 
-	if (!gles_create_graphics_program(
+	if (!get_graphics_program(
+		&g_program_nv12_to_rgba,
 		nv12torgba8888_vertex_shader_src,
-		nv12torgba8888_fragment_shader_src,
-		&program)) {
+		nv12torgba8888_fragment_shader_src)) {
 		goto cleanup;
 	}
+	program = g_program_nv12_to_rgba;
 
 	glGenFramebuffers(1, &fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -667,8 +720,6 @@ cleanup:
 		glDeleteFramebuffers(1, &fbo);
 	if (vbo)
 		glDeleteBuffers(1, &vbo);
-	if (program)
-		glDeleteProgram(program);
 	if (y_tex)
 		glDeleteTextures(1, &y_tex);
 	if (uv_tex)
