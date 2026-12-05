@@ -521,34 +521,32 @@ bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GL
 	return ok;
 }
 
-static void build_yuv_to_rgb_matrix(
-	csc_gles_color_space_t color_space, bool full_range,
-	GLfloat matrix[9], GLfloat offset[3])
+static void get_kr_kb(csc_gles_color_space_t color_space, float *kr, float *kb)
 {
-	float kr;
-	float kb;
-
 	switch (color_space) {
 	case CSC_GLES_COLOR_SPACE_BT709:
-		kr = 0.2126f;
-		kb = 0.0722f;
+		*kr = 0.2126f;
+		*kb = 0.0722f;
 		break;
 	case CSC_GLES_COLOR_SPACE_BT2020:
-		kr = 0.2627f;
-		kb = 0.0593f;
+		*kr = 0.2627f;
+		*kb = 0.0593f;
 		break;
 	case CSC_GLES_COLOR_SPACE_BT601:
 	default:
-		kr = 0.2990f;
-		kb = 0.1140f;
+		*kr = 0.2990f;
+		*kb = 0.1140f;
 		break;
 	}
+}
 
+static void build_yuv_to_rgb_matrix_common(
+	float kr, float kb,
+	float y_scale, float c_scale,
+	float y_offset, float c_offset,
+	GLfloat matrix[9], GLfloat offset[3])
+{
 	const float kg = 1.0f - kr - kb;
-	const float y_scale = full_range ? 1.0f : 255.0f / 219.0f;
-	const float c_scale = full_range ? 1.0f : 255.0f / 224.0f;
-	const float y_offset = full_range ? 0.0f : 16.0f / 255.0f;
-	const float c_offset = 128.0f / 255.0f;
 	const float rv = 2.0f * (1.0f - kr) * c_scale;
 	const float bu = 2.0f * (1.0f - kb) * c_scale;
 	const float gu = -2.0f * kb * (1.0f - kb) / kg * c_scale;
@@ -562,6 +560,38 @@ static void build_yuv_to_rgb_matrix(
 	offset[0] = -(matrix[0] * y_offset + matrix[2] * c_offset);
 	offset[1] = -(matrix[3] * y_offset + matrix[4] * c_offset + matrix[5] * c_offset);
 	offset[2] = -(matrix[6] * y_offset + matrix[7] * c_offset);
+}
+
+static void build_yuv_to_rgb_matrix(
+	csc_gles_color_space_t color_space, bool full_range,
+	GLfloat matrix[9], GLfloat offset[3])
+{
+	float kr;
+	float kb;
+	get_kr_kb(color_space, &kr, &kb);
+	build_yuv_to_rgb_matrix_common(
+		kr, kb,
+		full_range ? 1.0f : 255.0f / 219.0f,
+		full_range ? 1.0f : 255.0f / 224.0f,
+		full_range ? 0.0f : 16.0f / 255.0f,
+		128.0f / 255.0f,
+		matrix, offset);
+}
+
+static void build_yuv_to_rgb_matrix_10bit(
+	csc_gles_color_space_t color_space, bool full_range,
+	GLfloat matrix[9], GLfloat offset[3])
+{
+	float kr;
+	float kb;
+	get_kr_kb(color_space, &kr, &kb);
+	build_yuv_to_rgb_matrix_common(
+		kr, kb,
+		full_range ? 1.0f : 1023.0f / 876.0f,
+		full_range ? 1.0f : 1023.0f / 896.0f,
+		full_range ? 0.0f : 64.0f / 1023.0f,
+		512.0f / 1023.0f,
+		matrix, offset);
 }
 
 static bool csc_gles_convert_nv12_to_rgba8888_locked(
@@ -759,6 +789,353 @@ bool csc_gles_convert_nv12_to_rgba8888(
 
 	/* Do not leave the shared context current on this thread. */
 	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+static bool csc_gles_draw_to_dmabuf_locked(
+	int width, int height, int dst_fd, int dst_stride, bool dst_10bit,
+	GLuint program, GLuint y_tex, GLuint uv_tex,
+	const GLfloat matrix[9], const GLfloat offset[3])
+{
+	GLuint dst_tex = 0;
+	GLuint fbo = 0;
+	GLuint vbo = 0;
+	GLint pos_loc = -1;
+	EGLImageKHR image = EGL_NO_IMAGE_KHR;
+	bool ok = false;
+
+	if (!eglCreateImageKHR || !glEGLImageTargetTexture2DOES) {
+		LOG_E("EGL image functions are unavailable\n");
+		return false;
+	}
+
+	image = eglCreateImageKHR(
+		g_egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
+		(EGLClientBuffer)NULL,
+		(EGLint[]){
+			EGL_WIDTH, width,
+			EGL_HEIGHT, height,
+			EGL_LINUX_DRM_FOURCC_EXT,
+			dst_10bit ? DRM_FORMAT_ABGR2101010 : DRM_FORMAT_ABGR8888,
+			EGL_DMA_BUF_PLANE0_FD_EXT, dst_fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, dst_stride,
+			EGL_NONE
+		});
+	if (image == EGL_NO_IMAGE_KHR) {
+		LOG_E("Failed to create destination EGL image, err 0x%x\n", eglGetError());
+		goto cleanup;
+	}
+
+	glGenTextures(1, &dst_tex);
+	glBindTexture(GL_TEXTURE_2D, dst_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+	eglDestroyImageKHR(g_egl_display, image);
+	image = EGL_NO_IMAGE_KHR;
+
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			       GL_TEXTURE_2D, dst_tex, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		LOG_E("Destination framebuffer is incomplete\n");
+		goto cleanup;
+	}
+
+	static const GLfloat vertices[] = {
+		-1.0f, -1.0f,
+		 1.0f, -1.0f,
+		-1.0f,  1.0f,
+		 1.0f,  1.0f,
+	};
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+
+	pos_loc = glGetAttribLocation(program, "a_pos");
+	if (pos_loc < 0) {
+		LOG_E("Failed to find a_pos attribute\n");
+		goto cleanup;
+	}
+
+	glUseProgram(program);
+	glUniform1i(glGetUniformLocation(program, "u_y"), 0);
+	glUniform1i(glGetUniformLocation(program, "u_uv"), 1);
+	glUniformMatrix3fv(glGetUniformLocation(program, "u_matrix"),
+			   1, GL_TRUE, matrix);
+	glUniform3fv(glGetUniformLocation(program, "u_offset"), 1, offset);
+
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, y_tex);
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, uv_tex);
+
+	glViewport(0, 0, width, height);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glEnableVertexAttribArray((GLuint)pos_loc);
+	glVertexAttribPointer((GLuint)pos_loc, 2, GL_FLOAT, GL_FALSE, 0, 0);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glFinish();
+
+	ok = (glGetError() == GL_NO_ERROR);
+
+cleanup:
+	if (image != EGL_NO_IMAGE_KHR)
+		eglDestroyImageKHR(g_egl_display, image);
+	if (fbo)
+		glDeleteFramebuffers(1, &fbo);
+	if (vbo)
+		glDeleteBuffers(1, &vbo);
+	if (dst_tex)
+		glDeleteTextures(1, &dst_tex);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glUseProgram(0);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	if (pos_loc >= 0)
+		glDisableVertexAttribArray((GLuint)pos_loc);
+	glActiveTexture(GL_TEXTURE0);
+
+	return ok;
+}
+
+static bool csc_gles_convert_nv15_to_rgba_locked(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride, bool dst_10bit,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	GLuint y_tex = 0;
+	GLuint uv_tex = 0;
+	GLuint program = 0;
+	GLfloat matrix[9];
+	GLfloat offset[3];
+	int packed_width;
+	bool ok = false;
+
+	if (width <= 0 || height <= 0 ||
+	    (width & 3) || (height & 1) ||
+	    !y_data || !uv_data || dst_fd < 0 ||
+	    dst_stride < width * 4) {
+		LOG_E("Invalid NV15->RGBA parameters\n");
+		return false;
+	}
+
+	packed_width = (width / 4) * 5;
+	if (y_stride < packed_width || uv_stride < packed_width) {
+		LOG_E("Invalid NV15 strides (%d/%d < %d)\n",
+		      y_stride, uv_stride, packed_width);
+		return false;
+	}
+
+	build_yuv_to_rgb_matrix_10bit(color_space, full_range, matrix, offset);
+
+	while (glGetError() != GL_NO_ERROR)
+		;
+
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+	glGenTextures(1, &y_tex);
+	glBindTexture(GL_TEXTURE_2D, y_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, y_stride);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, y_stride, height, 0,
+		     GL_RED_INTEGER, GL_UNSIGNED_BYTE, y_data);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
+	glGenTextures(1, &uv_tex);
+	glBindTexture(GL_TEXTURE_2D, uv_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, uv_stride);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8UI, uv_stride, height / 2, 0,
+		     GL_RED_INTEGER, GL_UNSIGNED_BYTE, uv_data);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
+	if (!get_graphics_program(
+		&g_program_nv15_to_rgba,
+		nv12torgba8888_vertex_shader_src,
+		nv15torgba_fragment_shader_src)) {
+		goto cleanup;
+	}
+	program = g_program_nv15_to_rgba;
+
+	ok = csc_gles_draw_to_dmabuf_locked(
+		width, height, dst_fd, dst_stride, dst_10bit,
+		program, y_tex, uv_tex, matrix, offset);
+
+cleanup:
+	if (y_tex)
+		glDeleteTextures(1, &y_tex);
+	if (uv_tex)
+		glDeleteTextures(1, &uv_tex);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+	return ok;
+}
+
+static bool csc_gles_convert_nv15_to_rgba(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride, bool dst_10bit,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	pthread_mutex_lock(&g_lock);
+
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = csc_gles_convert_nv15_to_rgba_locked(
+		width, height, y_data, y_stride, uv_data, uv_stride,
+		dst_fd, dst_stride, dst_10bit, color_space, full_range);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+bool csc_gles_convert_nv15_to_rgba8888(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	return csc_gles_convert_nv15_to_rgba(
+		width, height, y_data, y_stride, uv_data, uv_stride,
+		dst_fd, dst_stride, false, color_space, full_range);
+}
+
+bool csc_gles_convert_nv15_to_rgba1010102(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	return csc_gles_convert_nv15_to_rgba(
+		width, height, y_data, y_stride, uv_data, uv_stride,
+		dst_fd, dst_stride, true, color_space, full_range);
+}
+
+static void build_rgb_to_yuv_matrix(
+	csc_gles_color_space_t color_space, GLfloat matrix[9])
+{
+	float kr;
+	float kb;
+	get_kr_kb(color_space, &kr, &kb);
+	const float kg = 1.0f - kr - kb;
+
+	matrix[0] = kr;
+	matrix[1] = kg;
+	matrix[2] = kb;
+	matrix[3] = -kr / (2.0f * (1.0f - kb));
+	matrix[4] = -kg / (2.0f * (1.0f - kb));
+	matrix[5] = 0.5f;
+	matrix[6] = 0.5f;
+	matrix[7] = -kg / (2.0f * (1.0f - kr));
+	matrix[8] = -kb / (2.0f * (1.0f - kr));
+}
+
+bool csc_gles_convert_rgba1010102_to_nv15(
+	const csc_gles_imported_buffer_t *buf,
+	GLuint *out_ssbo, size_t *out_sz,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	if (!buf || buf->type != CSC_GLES_BUFFER_TYPE_RGBA1010102 ||
+	    !out_ssbo || !out_sz) {
+		LOG_E("Invalid RGBA1010102->NV15 parameters\n");
+		return false;
+	}
+
+	int width = buf->buffer.rgba_buffer->width;
+	int height = buf->buffer.rgba_buffer->height;
+	if (width <= 0 || height <= 0 || (width & 3) || (height & 1)) {
+		LOG_E("NV15 requires width%%4==0 and height%%2==0\n");
+		return false;
+	}
+
+	int packed_width = (width / 4) * 5;
+	size_t total = (size_t)packed_width * height * 3 / 2;
+	size_t alloc = (total + 3) & ~(size_t)3;
+	GLuint word_count = (GLuint)(alloc / 4);
+	GLuint ssbo = 0;
+	GLuint program = 0;
+	GLfloat matrix[9];
+	bool ok = false;
+
+	pthread_mutex_lock(&g_lock);
+
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked())
+		goto unlock;
+
+	build_rgb_to_yuv_matrix(color_space, matrix);
+	while (glGetError() != GL_NO_ERROR)
+		;
+
+	glGenBuffers(1, &ssbo);
+	glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+	glBufferData(GL_SHADER_STORAGE_BUFFER, alloc, NULL, GL_STREAM_READ);
+	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+
+	if (!get_compute_program(
+		&g_program_rgba1010102_to_nv15,
+		rgba1010102tonv15_compute_shader_src)) {
+		goto unlock;
+	}
+	program = g_program_rgba1010102_to_nv15;
+
+	glUseProgram(program);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, buf->buffer.rgba_buffer->tex_id);
+	glUniform1i(glGetUniformLocation(program, "tex_src"), 0);
+	glUniform1i(glGetUniformLocation(program, "in_width"), width);
+	glUniform1i(glGetUniformLocation(program, "in_height"), height);
+	glUniform1i(glGetUniformLocation(program, "packed_width"), packed_width);
+	glUniformMatrix3fv(glGetUniformLocation(program, "u_rgb_to_yuv"),
+			   1, GL_TRUE, matrix);
+	glUniform1f(glGetUniformLocation(program, "u_y_offset"),
+		    full_range ? 0.0f : 64.0f);
+	glUniform1f(glGetUniformLocation(program, "u_y_scale"),
+		    full_range ? 1023.0f : 876.0f);
+	glUniform1f(glGetUniformLocation(program, "u_c_offset"), 512.0f);
+	glUniform1f(glGetUniformLocation(program, "u_c_scale"),
+		    full_range ? 1023.0f : 896.0f);
+
+	glDispatchCompute((word_count + 63) / 64, 1, 1);
+
+	glUseProgram(0);
+
+	*out_ssbo = ssbo;
+	*out_sz = total;
+	ssbo = 0;
+	ok = true;
+
+unlock:
+	if (ssbo)
+		glDeleteBuffers(1, &ssbo);
 
 	pthread_mutex_unlock(&g_lock);
 	return ok;

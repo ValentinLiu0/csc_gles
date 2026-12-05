@@ -120,6 +120,19 @@ void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf);
 bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz);
 
 /**
+ * Convert RGBA1010102 to packed 10-bit YUV420SP (NV15 / MPP_FMT_YUV420SP_10BIT).
+ * The result is written to an SSBO that the caller maps with
+ * csc_gles_ssbo_map() and copies to the destination planes. The packed
+ * output is tightly laid out: Y rows of (width / 4 * 5) bytes followed by
+ * height / 2 UV rows of the same byte width. width must be a multiple of 4
+ * and height must be even.
+ */
+bool csc_gles_convert_rgba1010102_to_nv15(
+	const csc_gles_imported_buffer_t *buf,
+	GLuint *out_ssbo, size_t *out_sz,
+	csc_gles_color_space_t color_space, bool full_range);
+
+/**
  * Convert an NV12 frame (Y and UV planes) to RGBA8888 and render it directly
  * into a DMA-BUF. The destination buffer must be a linear RGBA8888 buffer
  * with a pitch of dst_stride bytes. This is the reverse of
@@ -130,6 +143,29 @@ bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GL
  * width and height must be even (NV12 source).
  */
 bool csc_gles_convert_nv12_to_rgba8888(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range);
+
+/**
+ * Convert packed 10-bit YUV420SP (NV15 / MPP_FMT_YUV420SP_10BIT) to
+ * RGBA8888 or RGBA1010102, rendering directly into a DMA-BUF.
+ *
+ * Every four 10-bit samples of a plane are packed into five bytes, little
+ * endian, exactly like MPP's private 10-bit format. width must be a multiple
+ * of 4 and height must be even. y_stride / uv_stride are byte strides; the
+ * UV plane has height / 2 rows.
+ */
+bool csc_gles_convert_nv15_to_rgba8888(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range);
+
+bool csc_gles_convert_nv15_to_rgba1010102(
 	int width, int height,
 	const void *y_data, int y_stride,
 	const void *uv_data, int uv_stride,
