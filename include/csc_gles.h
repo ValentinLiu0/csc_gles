@@ -148,6 +148,20 @@ bool csc_gles_convert_nv12_imported_to_rgba8888(
 	const int dst_fd, const int dst_stride,
 	const csc_gles_color_space_t color_space, const bool full_range);
 
+/**
+ * Convert an imported RGBA8888 buffer directly into an NV12 DMA-BUF with
+ * explicit plane strides. When the driver supports GL_EXT_memory_object_fd
+ * the compute shader writes into the DMA-BUF without a CPU copy; otherwise a
+ * stride-aware CPU copy is used as a fallback.
+ *
+ * y_stride, uv_offset and uv_stride are in bytes. dst_size is the total size
+ * of the destination DMA-BUF.
+ */
+bool csc_gles_convert_rgba8888_to_nv12_dmabuf(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const size_t dst_size,
+	const int y_stride, const int uv_offset, const int uv_stride,
+	const csc_gles_color_space_t color_space, const bool full_range);
 void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf);
 
 bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz);

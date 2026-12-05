@@ -1,5 +1,8 @@
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
 
 #include <drm/drm_fourcc.h>
 
@@ -13,10 +16,16 @@ static PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR = nullptr;
 static PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = nullptr;
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = nullptr;
 
+static PFNGLCREATEMEMORYOBJECTSEXTPROC glCreateMemoryObjectsEXT = nullptr;
+static PFNGLDELETEMEMORYOBJECTSEXTPROC glDeleteMemoryObjectsEXT = nullptr;
+static PFNGLIMPORTMEMORYFDEXTPROC glImportMemoryFdEXT = nullptr;
+static PFNGLBUFFERSTORAGEMEMEXTPROC glBufferStorageMemEXT = nullptr;
+
 static EGLDisplay g_egl_display;
 static EGLContext g_egl_context;
 
 static bool g_allow_khr_ext = false;
+static bool g_allow_memory_object = false;
 
 /*
  * The EGL/GLES context is process-global. Several codec2 components (and the
@@ -30,6 +39,7 @@ static int g_refcount;
 static GLuint g_program_nv12_to_rgba;
 static GLuint g_program_nv15_to_rgba;
 static GLuint g_program_rgba_to_nv12;
+static GLuint g_program_rgba_to_nv12_strided;
 static GLuint g_program_rgba1010102_to_nv15;
 
 bool csc_gles_is_ready(void)
@@ -44,6 +54,18 @@ bool csc_gles_is_ready(void)
 		return false;
 
 	return true;
+}
+
+static bool gl_has_extension(const char *ext)
+{
+	GLint count = 0;
+	glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+	for (GLint i = 0; i < count; i++) {
+		const char *name = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+		if (name && strcmp(name, ext) == 0)
+			return true;
+	}
+	return false;
 }
 
 static bool csc_gles_init_locked(void)
@@ -118,6 +140,31 @@ static bool csc_gles_init_locked(void)
 			eglCreateImageKHR, eglDestroyImageKHR, glEGLImageTargetTexture2DOES);
 	}
 
+	/*
+	 * GL_EXT_memory_object_fd lets the compute shader write straight into a
+	 * DMA-BUF, which removes the CPU copy when encoding RGBA input.
+	 */
+	g_allow_memory_object = gl_has_extension("GL_EXT_memory_object") &&
+				gl_has_extension("GL_EXT_memory_object_fd");
+	if (g_allow_memory_object) {
+		glCreateMemoryObjectsEXT = (PFNGLCREATEMEMORYOBJECTSEXTPROC)
+			eglGetProcAddress("glCreateMemoryObjectsEXT");
+		glDeleteMemoryObjectsEXT = (PFNGLDELETEMEMORYOBJECTSEXTPROC)
+			eglGetProcAddress("glDeleteMemoryObjectsEXT");
+		glImportMemoryFdEXT = (PFNGLIMPORTMEMORYFDEXTPROC)
+			eglGetProcAddress("glImportMemoryFdEXT");
+		glBufferStorageMemEXT = (PFNGLBUFFERSTORAGEMEMEXTPROC)
+			eglGetProcAddress("glBufferStorageMemEXT");
+		if (!glCreateMemoryObjectsEXT || !glDeleteMemoryObjectsEXT ||
+		    !glImportMemoryFdEXT || !glBufferStorageMemEXT) {
+			LOG_W("GL_EXT_memory_object_fd functions are unreachable\n");
+			g_allow_memory_object = false;
+		}
+	}
+	LOG_I("GL_EXT_memory_object_fd %s\n", g_allow_memory_object ? "available" : "unavailable");
+
+	/* Never leave the shared context current on the initializing thread. */
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	return true;
 }
 
@@ -172,8 +219,10 @@ bool csc_gles_init(void)
 
 	if (g_refcount > 0) {
 		bool ok = csc_gles_make_current_locked();
-		if (ok)
+		if (ok) {
 			g_refcount++;
+			eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+		}
 		pthread_mutex_unlock(&g_lock);
 		return ok;
 	}
@@ -205,6 +254,11 @@ void csc_gles_deinit(void)
 	eglCreateImageKHR = nullptr;
 	eglDestroyImageKHR = nullptr;
 	glEGLImageTargetTexture2DOES = nullptr;
+	glCreateMemoryObjectsEXT = nullptr;
+	glDeleteMemoryObjectsEXT = nullptr;
+	glImportMemoryFdEXT = nullptr;
+	glBufferStorageMemEXT = nullptr;
+	g_allow_memory_object = false;
 
 	if (g_egl_display && g_egl_context)
 		eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, g_egl_context);
@@ -215,11 +269,14 @@ void csc_gles_deinit(void)
 		glDeleteProgram(g_program_nv15_to_rgba);
 	if (g_program_rgba_to_nv12)
 		glDeleteProgram(g_program_rgba_to_nv12);
+	if (g_program_rgba_to_nv12_strided)
+		glDeleteProgram(g_program_rgba_to_nv12_strided);
 	if (g_program_rgba1010102_to_nv15)
 		glDeleteProgram(g_program_rgba1010102_to_nv15);
 	g_program_nv12_to_rgba = 0;
 	g_program_nv15_to_rgba = 0;
 	g_program_rgba_to_nv12 = 0;
+	g_program_rgba_to_nv12_strided = 0;
 	g_program_rgba1010102_to_nv15 = 0;
 
 	if (g_egl_display) {
@@ -624,6 +681,27 @@ static void get_kr_kb(csc_gles_color_space_t color_space, float *kr, float *kb)
 		*kr = 0.2990f;
 		*kb = 0.1140f;
 		break;
+	}
+}
+
+/* Defined below; used by the RGBA -> NV12 compute path. */
+static void build_rgb_to_yuv_matrix(csc_gles_color_space_t color_space,
+				    GLfloat matrix[9]);
+
+static void get_yuv_range_params(bool full_range,
+				 float *y_offset, float *y_scale,
+				 float *c_offset, float *c_scale)
+{
+	if (full_range) {
+		*y_offset = 0.0f;
+		*y_scale = 255.0f;
+		*c_offset = 128.0f;
+		*c_scale = 255.0f;
+	} else {
+		*y_offset = 16.0f;
+		*y_scale = 219.0f;
+		*c_offset = 128.0f;
+		*c_scale = 224.0f;
 	}
 }
 
@@ -1081,6 +1159,183 @@ bool csc_gles_convert_nv12_imported_to_rgba1010102(
 
 	bool ok = csc_gles_convert_nv12_imported_locked(
 		buf, dst_fd, dst_stride, true, color_space, full_range);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+static bool upload_rgba_to_nv12_ssbo_locked(
+	const rgba_buffer_t *rgba, GLuint ssbo,
+	int y_stride, int uv_offset, int uv_stride,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	if (!rgba || y_stride < rgba->width || uv_stride < rgba->width ||
+	    (y_stride & 3) || (uv_stride & 3) || (uv_offset & 3)) {
+		return false;
+	}
+
+	if (!get_compute_program(&g_program_rgba_to_nv12_strided,
+				 rgba8888tonv12_strided_compute_shader_src)) {
+		return false;
+	}
+
+	int width = rgba->width;
+	int height = rgba->height;
+	GLfloat matrix[9];
+	float y_off, y_scale, c_off, c_scale;
+	build_rgb_to_yuv_matrix(color_space, matrix);
+	get_yuv_range_params(full_range, &y_off, &y_scale, &c_off, &c_scale);
+
+	glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+	glUseProgram(g_program_rgba_to_nv12_strided);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, rgba->tex_id);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "tex_src"), 0);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "in_width"), width);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "in_height"), height);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "y_stride"), y_stride);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "uv_offset"), uv_offset);
+	glUniform1i(glGetUniformLocation(g_program_rgba_to_nv12_strided, "uv_stride"), uv_stride);
+	glUniformMatrix3fv(glGetUniformLocation(g_program_rgba_to_nv12_strided, "u_rgb_to_yuv"),
+			   1, GL_TRUE, matrix);
+	glUniform1f(glGetUniformLocation(g_program_rgba_to_nv12_strided, "u_y_offset"), y_off);
+	glUniform1f(glGetUniformLocation(g_program_rgba_to_nv12_strided, "u_y_scale"), y_scale);
+	glUniform1f(glGetUniformLocation(g_program_rgba_to_nv12_strided, "u_c_offset"), c_off);
+	glUniform1f(glGetUniformLocation(g_program_rgba_to_nv12_strided, "u_c_scale"), c_scale);
+
+	glDispatchCompute((width + 31) / 32, (height + 15) / 16, 1);
+	glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+	return glGetError() == GL_NO_ERROR;
+}
+
+static bool copy_nv12_strided(const void *src, size_t src_size,
+			      int dst_fd, size_t dst_size,
+			      int width, int height,
+			      int y_stride, int uv_offset, int uv_stride)
+{
+	if (!src || src_size < (size_t)width * height * 3 / 2 ||
+	    dst_fd < 0 || y_stride < width || uv_stride < width ||
+	    (size_t)uv_offset + (size_t)uv_stride * (height / 2) > dst_size) {
+		return false;
+	}
+
+	void *dst = mmap(nullptr, dst_size, PROT_READ | PROT_WRITE,
+			 MAP_SHARED, dst_fd, 0);
+	if (dst == MAP_FAILED)
+		return false;
+
+	const uint8_t *src_y = (const uint8_t *)src;
+	const uint8_t *src_uv = src_y + (size_t)width * height;
+	uint8_t *dst_y = (uint8_t *)dst;
+	uint8_t *dst_uv = dst_y + uv_offset;
+
+	for (int y = 0; y < height; y++)
+		memcpy(dst_y + (size_t)y * y_stride, src_y + (size_t)y * width, width);
+	for (int y = 0; y < height / 2; y++)
+		memcpy(dst_uv + (size_t)y * uv_stride, src_uv + (size_t)y * width, width);
+
+	munmap(dst, dst_size);
+	return true;
+}
+
+bool csc_gles_convert_rgba8888_to_nv12_dmabuf(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const size_t dst_size,
+	const int y_stride, const int uv_offset, const int uv_stride,
+	const csc_gles_color_space_t color_space, const bool full_range)
+{
+	if (!buf ||
+	    (buf->type != CSC_GLES_BUFFER_TYPE_RGBA8888 &&
+	     buf->type != CSC_GLES_BUFFER_TYPE_RGBA1010102) ||
+	    !buf->buffer.rgba_buffer || dst_fd < 0 || dst_size == 0) {
+		return false;
+	}
+
+	const rgba_buffer_t *rgba = buf->buffer.rgba_buffer;
+	int width = rgba->width;
+	int height = rgba->height;
+	if (width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+	    y_stride < width || uv_stride < width ||
+	    (size_t)uv_offset < (size_t)y_stride * height ||
+	    (size_t)uv_offset + (size_t)uv_stride * (height / 2) > dst_size) {
+		return false;
+	}
+
+	pthread_mutex_lock(&g_lock);
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = false;
+
+	/*
+	 * Preferred path: bind the destination DMA-BUF as the compute shader
+	 * storage buffer so the GPU writes the NV12 planes in place.
+	 */
+	if (g_allow_memory_object &&
+	    !(y_stride & 3) && !(uv_stride & 3) && !(uv_offset & 3)) {
+		GLuint mem = 0;
+		GLuint ssbo = 0;
+		int fd = dup(dst_fd);
+		if (fd >= 0) {
+			while (glGetError() != GL_NO_ERROR)
+				;
+			glCreateMemoryObjectsEXT(1, &mem);
+			glImportMemoryFdEXT(mem, (GLuint64)dst_size,
+					    GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+			if (glGetError() != GL_NO_ERROR)
+				close(fd);
+			else {
+				glGenBuffers(1, &ssbo);
+				glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+				glBufferStorageMemEXT(GL_SHADER_STORAGE_BUFFER,
+						      (GLsizeiptr)dst_size, mem, 0);
+				if (glGetError() == GL_NO_ERROR) {
+					ok = upload_rgba_to_nv12_ssbo_locked(
+						rgba, ssbo, y_stride, uv_offset,
+						uv_stride, color_space, full_range);
+				}
+				if (ok)
+					glFinish();
+			}
+			if (ssbo)
+				glDeleteBuffers(1, &ssbo);
+			if (mem)
+				glDeleteMemoryObjectsEXT(1, &mem);
+		}
+	}
+
+	if (!ok) {
+		/*
+		 * Fallback: convert into a tightly packed SSBO and copy it into
+		 * the destination with the right plane strides.
+		 */
+		while (glGetError() != GL_NO_ERROR)
+			;
+		GLuint ssbo = 0;
+		size_t tight_size = (size_t)width * height * 3 / 2;
+		glGenBuffers(1, &ssbo);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+		glBufferData(GL_SHADER_STORAGE_BUFFER, tight_size, nullptr, GL_STREAM_READ);
+		if (glGetError() == GL_NO_ERROR &&
+		    upload_rgba_to_nv12_ssbo_locked(rgba, ssbo, width,
+						    width * height, width,
+						    color_space, full_range)) {
+			void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0,
+							tight_size, GL_MAP_READ_BIT);
+			if (mapped) {
+				ok = copy_nv12_strided(mapped, tight_size, dst_fd,
+						       dst_size, width, height,
+						       y_stride, uv_offset, uv_stride);
+				glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+			}
+		}
+		if (ssbo)
+			glDeleteBuffers(1, &ssbo);
+	}
 
 	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	pthread_mutex_unlock(&g_lock);
