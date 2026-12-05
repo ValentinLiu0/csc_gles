@@ -681,11 +681,11 @@ static void build_yuv_to_rgb_matrix_10bit(
 		matrix, offset);
 }
 
-static bool csc_gles_convert_nv12_to_rgba8888_locked(
+static bool csc_gles_convert_nv12_to_rgba_locked(
 	int width, int height,
 	const void *y_data, int y_stride,
 	const void *uv_data, int uv_stride,
-	int dst_fd, int dst_stride,
+	int dst_fd, int dst_stride, bool dst_10bit,
 	csc_gles_color_space_t color_space, bool full_range)
 {
 	GLuint y_tex = 0;
@@ -750,7 +750,8 @@ static bool csc_gles_convert_nv12_to_rgba8888_locked(
 		(EGLint[]){
 			EGL_WIDTH, width,
 			EGL_HEIGHT, height,
-			EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
+			EGL_LINUX_DRM_FOURCC_EXT,
+			dst_10bit ? DRM_FORMAT_ABGR2101010 : DRM_FORMAT_ABGR8888,
 			EGL_DMA_BUF_PLANE0_FD_EXT, dst_fd,
 			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
 			EGL_DMA_BUF_PLANE0_PITCH_EXT, dst_stride,
@@ -870,13 +871,36 @@ bool csc_gles_convert_nv12_to_rgba8888(
 		return false;
 	}
 
-	bool ok = csc_gles_convert_nv12_to_rgba8888_locked(
+	bool ok = csc_gles_convert_nv12_to_rgba_locked(
 		width, height, y_data, y_stride, uv_data, uv_stride,
-		dst_fd, dst_stride, color_space, full_range);
+		dst_fd, dst_stride, false, color_space, full_range);
 
 	/* Do not leave the shared context current on this thread. */
 	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+bool csc_gles_convert_nv12_to_rgba1010102(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range)
+{
+	pthread_mutex_lock(&g_lock);
+
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = csc_gles_convert_nv12_to_rgba_locked(
+		width, height, y_data, y_stride, uv_data, uv_stride,
+		dst_fd, dst_stride, true, color_space, full_range);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	pthread_mutex_unlock(&g_lock);
 	return ok;
 }
@@ -994,6 +1018,72 @@ cleanup:
 		glDisableVertexAttribArray((GLuint)pos_loc);
 	glActiveTexture(GL_TEXTURE0);
 
+	return ok;
+}
+
+static bool csc_gles_convert_nv12_imported_locked(
+	const csc_gles_imported_buffer_t *buf, int dst_fd, int dst_stride,
+	bool dst_10bit, csc_gles_color_space_t color_space, bool full_range)
+{
+	if (!buf || buf->type != CSC_GLES_BUFFER_TYPE_NV12 ||
+	    !buf->buffer.nv12_buffer || dst_fd < 0) {
+		return false;
+	}
+
+	const nv12_buffer_t *nv = buf->buffer.nv12_buffer;
+	if (!get_graphics_program(&g_program_nv12_to_rgba,
+				  nv12torgba8888_vertex_shader_src,
+				  nv12torgba8888_fragment_shader_src)) {
+		return false;
+	}
+
+	GLfloat matrix[9];
+	GLfloat offset[3];
+	build_yuv_to_rgb_matrix(color_space, full_range, matrix, offset);
+
+	return csc_gles_draw_to_dmabuf_locked(
+		nv->y_width, nv->y_height, dst_fd, dst_stride, dst_10bit,
+		g_program_nv12_to_rgba, nv->y_tex_id, nv->uv_tex_id,
+		matrix, offset);
+}
+
+bool csc_gles_convert_nv12_imported_to_rgba8888(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const int dst_stride,
+	const csc_gles_color_space_t color_space, const bool full_range)
+{
+	pthread_mutex_lock(&g_lock);
+
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = csc_gles_convert_nv12_imported_locked(
+		buf, dst_fd, dst_stride, false, color_space, full_range);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
+	return ok;
+}
+
+bool csc_gles_convert_nv12_imported_to_rgba1010102(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const int dst_stride,
+	const csc_gles_color_space_t color_space, const bool full_range)
+{
+	pthread_mutex_lock(&g_lock);
+
+	if (!csc_gles_is_ready() || !csc_gles_make_current_locked()) {
+		pthread_mutex_unlock(&g_lock);
+		return false;
+	}
+
+	bool ok = csc_gles_convert_nv12_imported_locked(
+		buf, dst_fd, dst_stride, true, color_space, full_range);
+
+	eglMakeCurrent(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	pthread_mutex_unlock(&g_lock);
 	return ok;
 }
 

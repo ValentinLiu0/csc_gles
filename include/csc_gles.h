@@ -139,6 +139,15 @@ bool csc_gles_import_nv12_dmabuf(const int width, const int height,
 				 const int uv_offset, const int uv_stride,
 				 csc_gles_imported_buffer_t **out_buf);
 
+/**
+ * Convert a buffer previously imported with csc_gles_import_nv12_dmabuf()
+ * into an RGBA8888 DMA-BUF. Both source and destination stay on the GPU.
+ */
+bool csc_gles_convert_nv12_imported_to_rgba8888(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const int dst_stride,
+	const csc_gles_color_space_t color_space, const bool full_range);
+
 void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf);
 
 bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz);
@@ -172,6 +181,25 @@ bool csc_gles_convert_nv12_to_rgba8888(
 	const void *uv_data, int uv_stride,
 	int dst_fd, int dst_stride,
 	csc_gles_color_space_t color_space, bool full_range);
+
+/**
+ * Convert an NV12 frame (CPU pointers) to RGBA1010102 and render it directly
+ * into a DMA-BUF.
+ */
+bool csc_gles_convert_nv12_to_rgba1010102(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range);
+
+/**
+ * Convert an imported NV12 buffer to RGBA1010102 directly into a DMA-BUF.
+ */
+bool csc_gles_convert_nv12_imported_to_rgba1010102(
+	const csc_gles_imported_buffer_t *buf,
+	const int dst_fd, const int dst_stride,
+	const csc_gles_color_space_t color_space, const bool full_range);
 
 /**
  * Convert packed 10-bit YUV420SP (NV15 / MPP_FMT_YUV420SP_10BIT) to
