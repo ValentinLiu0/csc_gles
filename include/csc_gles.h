@@ -220,9 +220,10 @@ bool csc_gles_convert_nv12_imported_to_rgba1010102(
  * RGBA8888 or RGBA1010102, rendering directly into a DMA-BUF.
  *
  * Every four 10-bit samples of a plane are packed into five bytes, little
- * endian, exactly like MPP's private 10-bit format. width must be a multiple
- * of 4 and height must be even. y_stride / uv_stride are byte strides; the
- * UV plane has height / 2 rows.
+ * endian, exactly like MPP's private 10-bit format. height must be even;
+ * widths that are not a multiple of four are unpacked from the padded final
+ * group. y_stride / uv_stride are byte strides; the UV plane has
+ * height / 2 rows.
  */
 bool csc_gles_convert_nv15_to_rgba8888(
 	int width, int height,

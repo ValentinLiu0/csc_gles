@@ -1358,14 +1358,14 @@ static bool csc_gles_convert_nv15_to_rgba_locked(
 	bool ok = false;
 
 	if (width <= 0 || height <= 0 ||
-	    (width & 3) || (height & 1) ||
+	    (height & 1) ||
 	    !y_data || !uv_data || dst_fd < 0 ||
 	    dst_stride < width * 4) {
 		LOG_E("Invalid NV15->RGBA parameters\n");
 		return false;
 	}
 
-	packed_width = (width / 4) * 5;
+	packed_width = ((width + 3) / 4) * 5;
 	if (y_stride < packed_width || uv_stride < packed_width) {
 		LOG_E("Invalid NV15 strides (%d/%d < %d)\n",
 		      y_stride, uv_stride, packed_width);
