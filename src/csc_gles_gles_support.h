@@ -7,6 +7,13 @@
 
 bool gles_is_ext_supported(const EGLDisplay disp, const char *ext_str);
 
+void gles_reset_extensions(void);
+
 bool gles_create_compute_program(const char *compute_shader_src, GLuint *out_program);
+
+bool gles_create_graphics_program(
+	const char *vertex_shader_src,
+	const char *fragment_shader_src,
+	GLuint *out_program);
 
 #endif // CSC_GLES_GLES_SUPPORT_H

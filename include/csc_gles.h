@@ -56,6 +56,12 @@ typedef enum csc_gles_buffer_type {
 	CSC_GLES_BUFFER_TYPE_MAX
 } csc_gles_buffer_type_t, buffer_type_t;
 
+typedef enum csc_gles_color_space {
+	CSC_GLES_COLOR_SPACE_BT601 = 0,
+	CSC_GLES_COLOR_SPACE_BT709,
+	CSC_GLES_COLOR_SPACE_BT2020,
+} csc_gles_color_space_t;
+
 typedef struct csc_gles_imported_rgba_buffer {
 	GLuint tex_id;
 	int width;
@@ -111,6 +117,23 @@ bool csc_gles_import_dmabuf(const csc_gles_buffer_type_t type,
 void csc_gles_free_buffer(csc_gles_imported_buffer_t *buf);
 
 bool csc_gles_convert_rgba8888_to_nv12(const csc_gles_imported_buffer_t *buf, GLuint *out_ssbo, size_t *out_sz);
+
+/**
+ * Convert an NV12 frame (Y and UV planes) to RGBA8888 and render it directly
+ * into a DMA-BUF. The destination buffer must be a linear RGBA8888 buffer
+ * with a pitch of dst_stride bytes. This is the reverse of
+ * csc_gles_convert_rgba8888_to_nv12() and uses a GLES fragment shader, so
+ * the destination is written by the GPU without a CPU copy.
+ *
+ * y_stride / uv_stride are byte strides; uv_data points at interleaved U/V.
+ * width and height must be even (NV12 source).
+ */
+bool csc_gles_convert_nv12_to_rgba8888(
+	int width, int height,
+	const void *y_data, int y_stride,
+	const void *uv_data, int uv_stride,
+	int dst_fd, int dst_stride,
+	csc_gles_color_space_t color_space, bool full_range);
 
 bool csc_gles_ssbo_map(const GLuint ssbo, size_t sz, void **out_data);
 bool csc_gles_ssbo_unmap(const GLuint ssbo);

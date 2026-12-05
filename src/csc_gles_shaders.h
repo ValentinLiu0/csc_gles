@@ -59,4 +59,29 @@ static const char *rgba8888tonv12_compute_shader_src =
 "    words[uvi] = uv;\n"
 "}\n";
 
+// NV12 to RGBA8888
+static const char *nv12torgba8888_vertex_shader_src =
+"#version 300 es\n"
+"in vec2 a_pos;\n"
+"out vec2 v_uv;\n"
+"void main() {\n"
+"    v_uv = a_pos * 0.5 + 0.5;\n"
+"    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+"}\n";
+
+static const char *nv12torgba8888_fragment_shader_src =
+"#version 300 es\n"
+"precision highp float;\n"
+"in vec2 v_uv;\n"
+"uniform sampler2D u_y;\n"
+"uniform sampler2D u_uv;\n"
+"uniform mat3 u_matrix;\n"
+"uniform vec3 u_offset;\n"
+"out vec4 frag_color;\n"
+"void main() {\n"
+"    vec3 yuv = vec3(texture(u_y, v_uv).r, texture(u_uv, v_uv).rg);\n"
+"    vec3 rgb = u_matrix * yuv + u_offset;\n"
+"    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n"
+"}\n";
+
 #endif // CSC_GLES_SHADERS_H
